@@ -11,6 +11,27 @@ use Drupal\Component\Datetime\TimeInterface;
 class ApcuBackend implements CacheBackendInterface {
 
   /**
+   * APCu key suffix for the entry holding an item's created timestamp.
+   *
+   * The timestamp of the last set() call for a cache item is stored as an
+   * integer (milliseconds) in a separate APCu entry. Unlike the payload
+   * entry, an integer entry can be updated with apcu_cas(), which does not
+   * acquire a write lock on the shared memory segment. This allows
+   * refreshing an unchanged cache item without rewriting its payload.
+   */
+  protected const CREATED_SUFFIX = ':apcu_created_time';
+
+  /**
+   * APCu key suffix for the entry holding an item's update lock.
+   *
+   * The lock entry holds an integer generation counter. A process may only
+   * write the payload entry after advancing the counter with apcu_cas(),
+   * which guarantees that under write contention exactly one process pays
+   * for the (write-locked) apcu_store() call.
+   */
+  protected const LOCK_SUFFIX = ':apcu_update_lock';
+
+  /**
    * The name of the cache bin to use.
    *
    * @var string
@@ -81,21 +102,27 @@ class ApcuBackend implements CacheBackendInterface {
    * {@inheritdoc}
    */
   public function get($cid, $allow_invalid = FALSE) {
-    $cache = apcu_fetch($this->getApcuKey($cid));
-    return $this->prepareItem($cache, $allow_invalid);
+    $cids = [$cid];
+    $cache = $this->getMultiple($cids, $allow_invalid);
+    return $cache[$cid] ?? FALSE;
   }
 
   /**
    * {@inheritdoc}
    */
   public function getMultiple(&$cids, $allow_invalid = FALSE) {
-    // Translate the requested cache item IDs to APCu keys.
+    // Translate the requested cache item IDs to APCu keys. Also fetch the
+    // created timestamp entries, which are authoritative when they exist.
     $map = [];
+    $fetch_keys = [];
     foreach ($cids as $cid) {
-      $map[$this->getApcuKey($cid)] = $cid;
+      $key = $this->getApcuKey($cid);
+      $map[$key] = $cid;
+      $fetch_keys[] = $key;
+      $fetch_keys[] = $key . static::CREATED_SUFFIX;
     }
 
-    $result = apcu_fetch(array_keys($map));
+    $result = apcu_fetch($fetch_keys);
     $cache = [];
     if ($result) {
       // Before checking the validity of each item individually, register the
@@ -103,18 +130,30 @@ class ApcuBackend implements CacheBackendInterface {
       // cache tag service to optimize cache tag lookups.
       if ($this->checksumProvider instanceof CacheTagsChecksumPreloadInterface) {
         $tags_for_preload = [];
-        foreach ($result as $item) {
-          if ($item->tags) {
-            $tags_for_preload[] = explode(' ', $item->tags);
+        foreach ($map as $key => $cid) {
+          if (isset($result[$key]->tags) && $result[$key]->tags) {
+            $tags_for_preload[] = explode(' ', $result[$key]->tags);
           }
         }
         $this->checksumProvider->registerCacheTagsForPreload(array_merge(...$tags_for_preload));
       }
-      foreach ($result as $key => $item) {
-        $item = $this->prepareItem($item, $allow_invalid);
-        if ($item) {
-          $cache[$map[$key]] = $item;
+      foreach ($map as $key => $cid) {
+        if (!isset($result[$key])) {
+          continue;
         }
+        $item = $this->prepareItem($result[$key], $allow_invalid);
+        if (!$item) {
+          continue;
+        }
+        // The created timestamp entry is refreshed by set() without
+        // rewriting the payload, so it takes precedence over the created
+        // timestamp embedded in the payload. Ignore the entry when a cache
+        // ID collision replaced it with something else than an integer.
+        $created = $result[$key . static::CREATED_SUFFIX] ?? NULL;
+        if (is_int($created)) {
+          $item->created = $created / 1000;
+        }
+        $cache[$cid] = $item;
       }
     }
     unset($result);
@@ -140,7 +179,9 @@ class ApcuBackend implements CacheBackendInterface {
    *   An APCUIterator containing matched items.
    */
   protected function getAll($prefix = '') {
-    return $this->getIterator('/^' . preg_quote($this->getApcuKey($prefix), '/') . '/');
+    // Exclude the created timestamp and update lock entries, which are
+    // implementation details of set() rather than cache items.
+    return $this->getIterator('/^' . preg_quote($this->getApcuKey($prefix), '/') . '.*(?<!' . preg_quote(static::CREATED_SUFFIX, '/') . ')(?<!' . preg_quote(static::LOCK_SUFFIX, '/') . ')$/');
   }
 
   /**
@@ -185,9 +226,99 @@ class ApcuBackend implements CacheBackendInterface {
   public function set($cid, $data, $expire = CacheBackendInterface::CACHE_PERMANENT, array $tags = []) {
     assert(Inspector::assertAllStrings($tags), 'Cache tags must be strings.');
     $tags = array_unique($tags);
+
+    $key = $this->getApcuKey($cid);
+    $created_key = $key . static::CREATED_SUFFIX;
+    $lock_key = $key . static::LOCK_SUFFIX;
+
+    $created = round(microtime(TRUE), 3);
+    $created_ms = (int) round($created * 1000);
+
+    $result = apcu_fetch([$key, $created_key, $lock_key]);
+    $stored = $result[$key] ?? NULL;
+    $old_created = $result[$created_key] ?? NULL;
+    $old_lock = $result[$lock_key] ?? NULL;
+
+    // If the stored payload would not change, only refresh the created
+    // timestamp entry. Under the ChainedFastBackend, every write to a bin
+    // outdates all fast backend items at once, after which each item gets
+    // written again with unchanged data just to renew its created timestamp.
+    // Updating an integer with apcu_cas() does not acquire a write lock on
+    // the shared memory segment, so unlike apcu_store() it does not block
+    // concurrent readers, and the payload is written only once for as long
+    // as the data does not change.
+    if (is_object($stored)
+      && $stored->expire == $expire
+      && $stored->tags === implode(' ', $tags)
+      && $this->checksumProvider->isValid($stored->checksum, $tags)
+      && $stored->data === $data) {
+      $this->updateCreatedTimestamp($created_key, $old_created, $created_ms);
+      return;
+    }
+
+    // The payload needs to be written. Elect a single writer by advancing
+    // the lock generation counter with an atomic compare-and-swap, so that
+    // concurrent set() calls for the same cache ID do not all pay for the
+    // write-locked apcu_store() call.
+    if ($old_lock === NULL) {
+      // Initialize the lock entry. If another process beats us to it, the
+      // counter starts at 0 either way, so the compare-and-swap below still
+      // elects exactly one writer.
+      apcu_add($lock_key, 0);
+      $old_lock = 0;
+    }
+    if (!is_int($old_lock)) {
+      // A cache ID collision replaced the lock entry with something else
+      // than an integer, so the lock cannot be used for this cache ID.
+      // Fall back to writing the payload directly.
+      $this->setWithoutLock($cid, $data, $expire, $tags, $created);
+      return;
+    }
+
+    if (apcu_cas($lock_key, $old_lock, $old_lock === PHP_INT_MAX ? 0 : $old_lock + 1)) {
+      $this->setWithoutLock($cid, $data, $expire, $tags, $created);
+      $this->updateCreatedTimestamp($created_key, $old_created, $created_ms);
+    }
+    // If the compare-and-swap failed, another process advanced the counter
+    // and has written, is writing, or is about to write this cache ID, so
+    // there is nothing left to do. Skipping the write is safe because cache
+    // consumers must tolerate best-effort semantics: a subsequent get()
+    // either returns the other process' write or a cache miss. If the other
+    // process dies before writing, the advanced counter stays in place and
+    // the next set() call will acquire the lock again.
+  }
+
+  /**
+   * Stores data for a cache ID without acquiring the update lock.
+   *
+   * @param string $cid
+   *   The cache ID of the data to store.
+   * @param mixed $data
+   *   The data to store in the cache.
+   * @param int $expire
+   *   One of the following values:
+   *   - CacheBackendInterface::CACHE_PERMANENT: Indicates that the item
+   *     should not be removed unless it is deleted explicitly.
+   *   - A Unix timestamp: Indicates that the item will be considered invalid
+   *     after this time, i.e. it will not be returned by get() unless
+   *     $allow_invalid has been set to TRUE. When the item has expired, it
+   *     may be permanently deleted by the garbage collector at any time.
+   * @param string[] $tags
+   *   An array of tags to be stored with the cache item. These should
+   *   normally identify objects used to build the cache item, which should
+   *   trigger cache invalidation when updated.
+   * @param float|null $created
+   *   (optional) The created timestamp to store with the cache item, in
+   *   seconds with millisecond precision. Defaults to the current time.
+   *
+   * @see \Drupal\Core\Cache\CacheBackendInterface::set()
+   */
+  protected function setWithoutLock($cid, $data, $expire = CacheBackendInterface::CACHE_PERMANENT, array $tags = [], ?float $created = NULL): void {
+    assert(Inspector::assertAllStrings($tags), 'Cache tags must be strings.');
+    $tags = array_unique($tags);
     $cache = new \stdClass();
     $cache->cid = $cid;
-    $cache->created = round(microtime(TRUE), 3);
+    $cache->created = $created ?? round(microtime(TRUE), 3);
     $cache->expire = $expire;
     $cache->tags = implode(' ', $tags);
     $cache->checksum = $this->checksumProvider->getCurrentChecksum($tags);
@@ -197,6 +328,34 @@ class ApcuBackend implements CacheBackendInterface {
 
     // Expiration is handled by our own prepareItem(), not APCu.
     apcu_store($this->getApcuKey($cid), $cache);
+  }
+
+  /**
+   * Updates the created timestamp entry for a cache item.
+   *
+   * @param string $created_key
+   *   The APCu key of the created timestamp entry.
+   * @param mixed $old_created
+   *   The current value of the created timestamp entry, or NULL if the entry
+   *   did not exist when it was fetched.
+   * @param int $created_ms
+   *   The new created timestamp in milliseconds.
+   */
+  protected function updateCreatedTimestamp(string $created_key, mixed $old_created, int $created_ms): void {
+    if ($old_created === NULL) {
+      // If another process creates the entry concurrently, it does so with
+      // an almost identical timestamp, so losing the race needs no handling.
+      apcu_add($created_key, $created_ms);
+      return;
+    }
+    if (is_int($old_created)) {
+      // If the compare-and-swap fails, another process refreshed the entry
+      // concurrently with an almost identical timestamp.
+      apcu_cas($created_key, $old_created, $created_ms);
+    }
+    // When the entry holds something else than an integer, a cache ID
+    // collision replaced it with another value. It is ignored when reading,
+    // so leave it alone.
   }
 
   /**
@@ -212,14 +371,21 @@ class ApcuBackend implements CacheBackendInterface {
    * {@inheritdoc}
    */
   public function delete($cid) {
-    apcu_delete($this->getApcuKey($cid));
+    $this->deleteMultiple([$cid]);
   }
 
   /**
    * {@inheritdoc}
    */
   public function deleteMultiple(array $cids) {
-    apcu_delete(array_map([$this, 'getApcuKey'], $cids));
+    $keys = [];
+    foreach ($cids as $cid) {
+      $key = $this->getApcuKey($cid);
+      $keys[] = $key;
+      $keys[] = $key . static::CREATED_SUFFIX;
+      $keys[] = $key . static::LOCK_SUFFIX;
+    }
+    apcu_delete($keys);
   }
 
   /**
