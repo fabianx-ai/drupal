@@ -175,6 +175,20 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
           $cids[array_search($item->cid, $cids_copy)] = $item->cid;
         }
         else {
+          // Unwrap data that set() stored in serialized form. This deep
+          // unserialization is guarded by the same reasoning as the try/catch
+          // around the fast backend get above: treat an item that fails to
+          // unserialize as a cache miss and fall through to the consistent
+          // backend.
+          if ($item->data instanceof SerializedCacheData) {
+            try {
+              $item->data = $item->data->unwrap();
+            }
+            catch (\Exception) {
+              $cids[array_search($item->cid, $cids_copy)] = $item->cid;
+              continue;
+            }
+          }
           $cache[$item->cid] = $item;
         }
       }
@@ -188,9 +202,18 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
         $cache[$item->cid] = $item;
         // Only write back to the fast backend if the created time will be later
         // than $last_write_timestamp the next time it is retrieved, to
-        // avoid wasted writes.
+        // avoid wasted writes. The data is written back in its wrapped,
+        // serialized form, so the fast backend does not have to serialize the
+        // deep data structure again.
         if ((!$allow_invalid || $item->valid) && $compare > $last_write_timestamp) {
           $this->fastBackend->set($item->cid, $item->data, $item->expire, $item->tags);
+        }
+        // Unwrap data that set() stored in serialized form after the write
+        // back, keeping data written before the wrapper existed as it is.
+        // Exceptions bubble up, because the consistent backend is
+        // authoritative.
+        if ($item->data instanceof SerializedCacheData) {
+          $item->data = $item->data->unwrap();
         }
       }
     }
@@ -217,6 +240,12 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
     //
     // In both cases, don't bother writing back to the fast backend - the next
     // call to ::get() with this cache ID will do that.
+    //
+    // The data is serialized here, once for both backends. Storing the
+    // wrapper is cheap for any backend, because serializing it again only
+    // serializes one object with one string property instead of the deep
+    // data structure.
+    $data = SerializedCacheData::wrap($data);
     $cached = $this->consistentBackend->get($cid);
     $this->consistentBackend->set($cid, $data, $expire, $tags);
     if ($cached) {
@@ -228,6 +257,11 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
    * {@inheritdoc}
    */
   public function setMultiple(array $items) {
+    // See set() for why the data is serialized and wrapped here.
+    foreach ($items as &$item) {
+      $item['data'] = SerializedCacheData::wrap($item['data']);
+    }
+    unset($item);
     $cids = array_keys($items);
 
     $cached = $this->consistentBackend->getMultiple($cids);

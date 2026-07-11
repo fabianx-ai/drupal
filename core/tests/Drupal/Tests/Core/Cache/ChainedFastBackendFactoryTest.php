@@ -44,8 +44,10 @@ class ChainedFastBackendFactoryTest extends UnitTestCase {
 
     $cacheBackend = $cacheFactory->get('test_bin');
 
-    // The test backend should be returned directly.
-    $this->assertSame($testCacheBackend, $cacheBackend);
+    // A wrapping ChainedFastBackend should be returned, so that the stored
+    // data format does not depend on the availability of a fast backend in
+    // this process.
+    $this->assertInstanceOf(ChainedFastBackend::class, $cacheBackend);
   }
 
   /**

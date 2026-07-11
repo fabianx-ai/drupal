@@ -81,23 +81,28 @@ class ChainedFastBackendFactory implements CacheFactoryInterface {
    *   The cache backend object associated with the specified bin.
    */
   public function get($bin) {
-    // Use the chained backend only if there is a fast backend available and it
-    // is not the same as the consistent backend; otherwise, just return the
-    // consistent backend directly.
+    // Use a real fast backend only if one is available and it is not the same
+    // as the consistent backend; otherwise, chain with a null backend. The
+    // wrapping ChainedFastBackend is used in both cases, so that every
+    // process stores data in the consistent backend in the same (serialized)
+    // format, no matter whether a fast backend is available in the process.
+    // For example, the CLI often runs without APCu while the web server uses
+    // it, and both share the consistent backend.
     if (
       isset($this->fastServiceName)
       &&
       $this->fastServiceName !== $this->consistentServiceName
     ) {
-      return new ChainedFastBackend(
-        $this->container->get($this->consistentServiceName)->get($bin),
-        $this->container->get($this->fastServiceName)->get($bin),
-        $bin
-      );
+      $fast_backend = $this->container->get($this->fastServiceName)->get($bin);
     }
     else {
-      return $this->container->get($this->consistentServiceName)->get($bin);
+      $fast_backend = new NullBackend($bin);
     }
+    return new ChainedFastBackend(
+      $this->container->get($this->consistentServiceName)->get($bin),
+      $fast_backend,
+      $bin
+    );
   }
 
 }
