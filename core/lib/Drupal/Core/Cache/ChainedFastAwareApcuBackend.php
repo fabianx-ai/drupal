@@ -58,10 +58,12 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
    */
   public function getMultiple(&$cids, $allow_invalid = FALSE) {
     // Translate the requested cache item IDs to APCu keys. Also fetch the
-    // created timestamp and update lock entries; the created timestamp is
-    // authoritative when it exists, and both raw values are attached to the
-    // returned items so a later set() call can pass such an item back in to
-    // avoid fetching the stored payload again.
+    // created timestamp entries; the created timestamp is authoritative
+    // when it exists, and its raw value is attached to the returned items
+    // so a later set() call can pass such an item back in to avoid fetching
+    // the stored payload again. The update lock entry is deliberately not
+    // fetched: it is only needed when a payload has to be written, so set()
+    // fetches it on that rare path instead of every read paying for it.
     $map = [];
     $fetch_keys = [];
     foreach ($cids as $cid) {
@@ -69,7 +71,6 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
       $map[$key] = $cid;
       $fetch_keys[] = $key;
       $fetch_keys[] = $key . static::CREATED_SUFFIX;
-      $fetch_keys[] = $key . static::LOCK_SUFFIX;
     }
 
     $result = apcu_fetch($fetch_keys);
@@ -100,9 +101,7 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
         // timestamp embedded in the payload. Ignore the entry when a cache
         // ID collision replaced it with something else than an integer.
         $created = $result[$key . static::CREATED_SUFFIX] ?? NULL;
-        $lock = $result[$key . static::LOCK_SUFFIX] ?? NULL;
         $item->apcu_created = is_int($created) ? $created : NULL;
-        $item->apcu_lock = is_int($lock) ? $lock : NULL;
         if ($item->apcu_created !== NULL) {
           $item->created = $item->apcu_created / 1000;
         }
@@ -118,7 +117,7 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
   /**
    * {@inheritdoc}
    */
-  public function set($cid, $data, $expire = CacheBackendInterface::CACHE_PERMANENT, array $tags = [], ?object $item = NULL) {
+  public function set($cid, $data, $expire = CacheBackendInterface::CACHE_PERMANENT, array $tags = [], ?object $item = NULL): void {
     assert(Inspector::assertAllStrings($tags), 'Cache tags must be strings.');
     $tags = array_unique($tags);
 
@@ -139,7 +138,11 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
       $stored_tags = implode(' ', $item->tags);
       $stored_checksum = $item->checksum;
       $old_created = $item->apcu_created;
-      $old_lock = $item->apcu_lock;
+      // Items from getMultiple() do not carry the lock entry; it is only
+      // needed if the payload turns out to need writing, and is fetched
+      // below in that case.
+      $have_lock = FALSE;
+      $old_lock = NULL;
     }
     else {
       $result = apcu_fetch([$key, $created_key, $lock_key]);
@@ -151,6 +154,7 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
       $stored_checksum = $payload_exists ? $stored->checksum : NULL;
       $old_created = $result[$created_key] ?? NULL;
       $old_lock = $result[$lock_key] ?? NULL;
+      $have_lock = TRUE;
     }
 
     // If the stored payload would not change, only refresh the created
@@ -163,6 +167,15 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
       && $stored_data === $data) {
       $this->updateCreatedTimestamp($created_key, $old_created, $created_ms);
       return;
+    }
+
+    // The payload needs to be written; the lock entry is needed now. When
+    // a passed-in item was used above, the entry has not been fetched yet.
+    if (!$have_lock) {
+      $old_lock = apcu_fetch($lock_key);
+      if ($old_lock === FALSE) {
+        $old_lock = NULL;
+      }
     }
 
     // The payload needs to be written. Elect a single writer by advancing
@@ -228,14 +241,14 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
   /**
    * {@inheritdoc}
    */
-  public function delete($cid) {
+  public function delete($cid): void {
     $this->deleteMultiple([$cid]);
   }
 
   /**
    * {@inheritdoc}
    */
-  public function deleteMultiple(array $cids) {
+  public function deleteMultiple(array $cids): void {
     $keys = [];
     foreach ($cids as $cid) {
       $key = $this->getApcuKey($cid);

@@ -44,6 +44,6 @@ interface RefreshableCacheBackendInterface extends CacheBackendInterface {
    *
    * @see \Drupal\Core\Cache\CacheBackendInterface::set()
    */
-  public function set($cid, $data, $expire = CacheBackendInterface::CACHE_PERMANENT, array $tags = [], ?object $item = NULL);
+  public function set($cid, $data, $expire = CacheBackendInterface::CACHE_PERMANENT, array $tags = [], ?object $item = NULL): void;
 
 }
