@@ -112,6 +112,7 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
   public function getMultiple(&$cids, $allow_invalid = FALSE) {
     $cids_copy = $cids;
     $cache = [];
+    $outdated = [];
 
     // If we can determine the time at which the last write to the consistent
     // backend occurred (we might not be able to if it has been recently
@@ -173,6 +174,10 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
       foreach ($items as $item) {
         if ($item->created < $last_write_timestamp) {
           $cids[array_search($item->cid, $cids_copy)] = $item->cid;
+          // Keep the outdated item so that it can be passed back to the fast
+          // backend, which can then skip rewriting the payload when only the
+          // created timestamp is outdated.
+          $outdated[$item->cid] = $item;
         }
         else {
           $cache[$item->cid] = $item;
@@ -184,13 +189,23 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
     // backend, retrieve them from the consistent backend and store them in the
     // fast one.
     if ($cids) {
+      $fast_backend_is_apcu = $this->fastBackend instanceof ApcuBackend;
       foreach ($this->consistentBackend->getMultiple($cids, $allow_invalid) as $item) {
         $cache[$item->cid] = $item;
         // Only write back to the fast backend if the created time will be later
         // than $last_write_timestamp the next time it is retrieved, to
         // avoid wasted writes.
         if ((!$allow_invalid || $item->valid) && $compare > $last_write_timestamp) {
-          $this->fastBackend->set($item->cid, $item->data, $item->expire, $item->tags);
+          if ($fast_backend_is_apcu) {
+            // Pass the outdated fast backend item along, which allows the
+            // fast backend to skip rewriting the payload when the data did
+            // not change and only its created timestamp is outdated.
+            // @todo Move this to an interface in https://www.drupal.org/i/3396880
+            $this->fastBackend->set($item->cid, $item->data, $item->expire, $item->tags, $outdated[$item->cid] ?? NULL);
+          }
+          else {
+            $this->fastBackend->set($item->cid, $item->data, $item->expire, $item->tags);
+          }
         }
       }
     }

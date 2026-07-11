@@ -71,6 +71,20 @@ class ApcuBackendTest extends GenericCacheBackendUnitTestBase {
     $raw_tagged = apcu_fetch($key);
     $this->assertNotSame($raw_changed->created, $raw_tagged->created);
     $this->assertSame(['test_tag:1'], $backend->get('apcu_refresh_test')->tags);
+
+    // Passing a previously fetched item back into set() also refreshes the
+    // created timestamp without rewriting the payload.
+    $item = $backend->get('apcu_refresh_test');
+    usleep(5000);
+    $backend->set('apcu_refresh_test', 'another value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1'], $item);
+    $raw_after_item = apcu_fetch($key);
+    $this->assertSame($raw_tagged->created, $raw_after_item->created);
+    $this->assertGreaterThan($item->created, $backend->get('apcu_refresh_test')->created);
+
+    // A passed item does not prevent writing changed data.
+    $item = $backend->get('apcu_refresh_test');
+    $backend->set('apcu_refresh_test', 'changed value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1'], $item);
+    $this->assertSame('changed value', $backend->get('apcu_refresh_test')->data);
   }
 
   /**
