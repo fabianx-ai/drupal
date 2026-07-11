@@ -144,6 +144,40 @@ class ChainedFastAwareApcuBackendTest extends ApcuBackendTest {
   }
 
   /**
+   * Tests that a generation-mismatched payload is refused as fresh.
+   *
+   * Regression test for the interleaving found by the TLA+ model
+   * (formal/RevalidationWatermarks.tla in the paper repository): a writer
+   * that stalls between winning its lock generation and storing must not
+   * have its stale bytes vouched for by a newer generation's watermark.
+   * Readers compare the generation stamped into the payload against the
+   * current lock entry; a mismatch reports the item as maximally stale.
+   */
+  public function testStaleGenerationRefused(): void {
+    $backend = $this->getCacheBackend();
+    $backend->set('gen_test', 'some value');
+    $key = $backend->getApcuKey('gen_test');
+    $this->assertGreaterThan(0, $backend->get('gen_test')->created);
+
+    // Simulate a newer generation having completed after this payload's
+    // writer won its own: advance the lock counter past the stamp.
+    apcu_store($key . ':apcu_update_lock', 99);
+
+    // Standalone consumers still get the data, but the item reports as
+    // maximally stale, so layered consumers will refetch it.
+    $item = $backend->get('gen_test');
+    $this->assertSame('some value', $item->data);
+    $this->assertSame(0, $item->created);
+
+    // A subsequent set() with identical data must not take the fast path:
+    // the payload is rewritten with the current generation and freshness
+    // returns (self-healing rather than a permanent refetch loop).
+    $backend->set('gen_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, [], $item);
+    $this->assertGreaterThan(0, $backend->get('gen_test')->created);
+    $this->assertSame(100, apcu_fetch($key)->apcu_generation);
+  }
+
+  /**
    * Tests that ChainedFastBackend refreshes items without payload rewrites.
    */
   public function testChainedFastBackendRefresh(): void {
