@@ -41,6 +41,11 @@ interface RefreshableCacheBackendInterface extends CacheBackendInterface {
    * @param object|null $item
    *   (optional) A cache item previously returned by getMultiple() for the
    *   same cache ID, possibly with outdated data. Defaults to NULL.
+   *   @internal The item must originate from this backend's getMultiple().
+   *   For such items, passing the item is never worse than omitting it:
+   *   every internal mutation is a compare-and-swap from the witnessed
+   *   values the item carries, so a stale item degrades to skipped work,
+   *   never to a state that racing plain set() calls could not produce.
    *
    * @see \Drupal\Core\Cache\CacheBackendInterface::set()
    */

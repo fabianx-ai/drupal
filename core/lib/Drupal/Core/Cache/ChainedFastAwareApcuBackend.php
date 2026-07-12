@@ -206,6 +206,9 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
     if ($payload_exists
       && $stored_generation !== NULL
       && $stored_generation === $old_lock
+      // Deliberately loose: consistent backends may return expire as a
+      // numeric string (database drivers); strict comparison would force
+      // the slow path on every such item.
       && $stored_expire == $expire
       && $stored_tags === implode(' ', $tags)
       && $this->checksumProvider->isValid($stored_checksum, $tags)
