@@ -175,6 +175,39 @@ class ChainedFastAwareApcuBackendTest extends ApcuBackendTest {
     $backend->set('gen_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, [], $item);
     $this->assertGreaterThan(0, $backend->get('gen_test')->created);
     $this->assertSame(100, apcu_fetch($key)->apcu_generation);
+    $this->assertSame(100, apcu_fetch($key . ':apcu_created_time') & ((1 << 20) - 1));
+  }
+
+  /**
+   * Tests recovery when the lock entry is evicted (generation ABA guard).
+   *
+   * Regression test for the eviction interleaving found by the TLA+ model:
+   * if an evicted lock entry were re-created at a small reused value, a
+   * stalled writer's stale store could match the re-created counter and a
+   * newer watermark. The lock entry is therefore re-created from a fresh
+   * time reading, and the watermark attests the generation it vouches for.
+   */
+  public function testLockEvictionHeals(): void {
+    $backend = $this->getCacheBackend();
+    $backend->set('evict_test', 'some value');
+    $key = $backend->getApcuKey('evict_test');
+    $this->assertGreaterThan(0, $backend->get('evict_test')->created);
+
+    // Simulate APCu evicting the lock entry under memory pressure.
+    apcu_delete($key . ':apcu_update_lock');
+
+    // Without a lock entry there is no trustworthy attestation.
+    $item = $backend->get('evict_test');
+    $this->assertSame('some value', $item->data);
+    $this->assertSame(0, $item->created);
+
+    // The next write re-creates the lock entry from a fresh time reading,
+    // so its generations cannot collide with any pre-eviction stamp.
+    $backend->set('evict_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, [], $item);
+    $this->assertGreaterThan(0, $backend->get('evict_test')->created);
+    $lock = apcu_fetch($key . ':apcu_update_lock');
+    $this->assertGreaterThan(1_000_000_000_000, $lock);
+    $this->assertSame($lock, apcu_fetch($key)->apcu_generation);
   }
 
   /**

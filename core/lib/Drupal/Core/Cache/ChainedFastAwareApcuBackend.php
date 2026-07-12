@@ -9,9 +9,10 @@ use Drupal\Component\Assertion\Inspector;
  *
  * This backend behaves like \Drupal\Core\Cache\ApcuBackend, but splits every
  * cache item into up to three APCu entries:
- * - The payload entry, holding the cache item as stored by ApcuBackend.
- * - A created timestamp entry, holding the timestamp of the last set() call
- *   for the cache ID as an integer (milliseconds).
+ * - The payload entry, holding the cache item as stored by ApcuBackend,
+ *   stamped with the lock generation that wrote it.
+ * - A watermark entry: one integer packing the timestamp of the last set()
+ *   call (milliseconds) with the generation it attests (see GEN_BITS).
  * - An update lock entry, holding an integer generation counter.
  *
  * Unlike apcu_store(), which acquires a write lock on the shared memory
@@ -43,6 +44,23 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
    * APCu key suffix for the entry holding an item's update lock.
    */
   protected const LOCK_SUFFIX = ':apcu_update_lock';
+
+  /**
+   * Bits of the watermark entry reserved for the attested generation.
+   *
+   * The watermark packs (created milliseconds << GEN_BITS) | (generation
+   * masked to GEN_BITS) into one integer, so a single apcu_cas() updates
+   * the freshness timestamp and the generation it attests atomically.
+   * Readers require the attested generation to match the payload's stamp;
+   * without this coupling, a watermark written by one generation could
+   * vouch for a payload stored by another (see the TLA+ model).
+   */
+  protected const GEN_BITS = 20;
+
+  /**
+   * Mask for the generation part of the watermark entry.
+   */
+  protected const GEN_MASK = (1 << self::GEN_BITS) - 1;
 
   /**
    * {@inheritdoc}
@@ -100,25 +118,31 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
         if (!$item) {
           continue;
         }
-        // The created timestamp entry is refreshed by set() without
-        // rewriting the payload, so it takes precedence over the created
-        // timestamp embedded in the payload. Ignore the entry when a cache
-        // ID collision replaced it with something else than an integer.
-        $created = $result[$key . static::CREATED_SUFFIX] ?? NULL;
+        // The watermark entry is refreshed by set() without rewriting the
+        // payload, so it takes precedence over the created timestamp
+        // embedded in the payload -- but only when its attested generation
+        // and the payload's stamp agree with the current lock entry.
+        $watermark = $result[$key . static::CREATED_SUFFIX] ?? NULL;
         $lock = $result[$key . static::LOCK_SUFFIX] ?? NULL;
-        $item->apcu_created = is_int($created) ? $created : NULL;
+        $item->apcu_watermark = is_int($watermark) ? $watermark : NULL;
         $item->apcu_lock = is_int($lock) ? $lock : NULL;
-        if (($item->apcu_generation ?? NULL) !== $item->apcu_lock
-          || $item->apcu_lock === NULL) {
-          // The payload was not written by the current lock generation: a
-          // stalled writer's store landed after a newer generation
-          // completed, the payload predates this backend, or the lock cell
-          // is unusable. Report the item as maximally stale so layered
-          // consumers refetch it; the next write restores the match.
+        $generation = $item->apcu_generation ?? NULL;
+        if ($generation === NULL
+          || $item->apcu_lock === NULL
+          || $generation !== $item->apcu_lock
+          || $item->apcu_watermark === NULL
+          || ($item->apcu_watermark & static::GEN_MASK) !== ($generation & static::GEN_MASK)) {
+          // No trustworthy freshness attestation: the payload was not
+          // written by the current lock generation (a stalled writer's
+          // store landed after a newer generation completed, or the
+          // payload predates this backend), the watermark attests a
+          // different generation, or a cell is missing or unusable.
+          // Report the item as maximally stale so layered consumers
+          // refetch it; the next write restores the match.
           $item->created = 0;
         }
-        elseif ($item->apcu_created !== NULL) {
-          $item->created = $item->apcu_created / 1000;
+        else {
+          $item->created = ($item->apcu_watermark >> static::GEN_BITS) / 1000;
         }
         $cache[$cid] = $item;
       }
@@ -140,9 +164,11 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
     $created_key = $key . static::CREATED_SUFFIX;
     $lock_key = $key . static::LOCK_SUFFIX;
 
-    $created_ms = (int) round(microtime(TRUE) * 1000);
+    // Truncate rather than round: rounding up would stamp freshness up to
+    // half a millisecond into the future, the unsafe direction.
+    $created_ms = (int) (microtime(TRUE) * 1000);
 
-    if ($item !== NULL && property_exists($item, 'apcu_created') && $item->cid === $cid) {
+    if ($item !== NULL && property_exists($item, 'apcu_watermark') && $item->cid === $cid) {
       // A cache item previously returned by getMultiple() was passed in, so
       // the stored payload does not have to be fetched again. If any of the
       // entries changed since the item was fetched, the compare-and-swap
@@ -153,7 +179,7 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
       $stored_tags = implode(' ', $item->tags);
       $stored_checksum = $item->checksum;
       $stored_generation = $item->apcu_generation ?? NULL;
-      $old_created = $item->apcu_created;
+      $old_watermark = $item->apcu_watermark;
       $old_lock = $item->apcu_lock ?? NULL;
     }
     else {
@@ -165,7 +191,7 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
       $stored_tags = $payload_exists ? $stored->tags : NULL;
       $stored_checksum = $payload_exists ? $stored->checksum : NULL;
       $stored_generation = $payload_exists ? ($stored->apcu_generation ?? NULL) : NULL;
-      $old_created = $result[$created_key] ?? NULL;
+      $old_watermark = $result[$created_key] ?? NULL;
       $old_lock = $result[$lock_key] ?? NULL;
     }
 
@@ -184,7 +210,10 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
       && $stored_tags === implode(' ', $tags)
       && $this->checksumProvider->isValid($stored_checksum, $tags)
       && $stored_data === $data) {
-      $this->updateCreatedTimestamp($created_key, $old_created, $created_ms);
+      // The new watermark attests the generation whose payload was just
+      // verified byte-identical.
+      $this->updateWatermark($created_key, $old_watermark,
+        ($created_ms << static::GEN_BITS) | ($stored_generation & static::GEN_MASK));
       return;
     }
 
@@ -193,11 +222,16 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
     // concurrent set() calls for the same cache ID do not all pay for the
     // write-locked apcu_store() call.
     if ($old_lock === NULL) {
-      // Initialize the lock entry. If another process beats us to it, the
-      // counter starts at 0 either way, so the compare-and-swap below still
-      // elects exactly one writer.
-      apcu_add($lock_key, 0);
-      $old_lock = 0;
+      // Initialize the lock entry with a FRESH time reading (not the value
+      // stamped at set() entry): generations issued after an eviction are
+      // then disjoint from any generation an earlier, stalled writer can
+      // hold, which is what defeats the eviction-ABA the TLA+ model
+      // exhibits for a restart at a reused value. If another process beats
+      // us to the add, its value differs from ours, the compare-and-swap
+      // below fails, and this write is skipped (the other writer's is in
+      // flight).
+      $old_lock = (int) (microtime(TRUE) * 1000);
+      apcu_add($lock_key, $old_lock);
     }
     if (!is_int($old_lock)) {
       // A cache ID collision replaced the lock entry with something else
@@ -210,10 +244,14 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
       return;
     }
 
-    $new_lock = $old_lock === PHP_INT_MAX ? 0 : $old_lock + 1;
+    // Wrap to a fresh time reading, never to a reusable small value.
+    $new_lock = $old_lock === PHP_INT_MAX
+      ? (int) (microtime(TRUE) * 1000)
+      : $old_lock + 1;
     if (apcu_cas($lock_key, $old_lock, $new_lock)) {
       $this->storePayload($cid, $data, $expire, $tags, $new_lock);
-      $this->updateCreatedTimestamp($created_key, $old_created, $created_ms);
+      $this->updateWatermark($created_key, $old_watermark,
+        ($created_ms << static::GEN_BITS) | ($new_lock & static::GEN_MASK));
     }
     // If the compare-and-swap failed, another process advanced the counter
     // and has written, is writing, or is about to write this cache ID, so
@@ -264,27 +302,31 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
   }
 
   /**
-   * Updates the created timestamp entry for a cache item.
+   * Updates the watermark entry for a cache item.
+   *
+   * The watermark packs the created timestamp and the attested generation
+   * into one integer (see GEN_BITS), so a single compare-and-swap updates
+   * both atomically.
    *
    * @param string $created_key
-   *   The APCu key of the created timestamp entry.
-   * @param mixed $old_created
-   *   The current value of the created timestamp entry, or NULL if the entry
-   *   did not exist when it was fetched.
-   * @param int $created_ms
-   *   The new created timestamp in milliseconds.
+   *   The APCu key of the watermark entry.
+   * @param mixed $old_watermark
+   *   The packed value witnessed when the cells were fetched, or NULL if
+   *   the entry did not exist then.
+   * @param int $new_watermark
+   *   The new packed (created milliseconds, attested generation) value.
    */
-  protected function updateCreatedTimestamp(string $created_key, mixed $old_created, int $created_ms): void {
-    if ($old_created === NULL) {
-      // If another process creates the entry concurrently, it does so with
-      // an almost identical timestamp, so losing the race needs no handling.
-      apcu_add($created_key, $created_ms);
+  protected function updateWatermark(string $created_key, mixed $old_watermark, int $new_watermark): void {
+    if ($old_watermark === NULL) {
+      // If another process creates the entry concurrently, losing the add
+      // race needs no handling: the winner's attestation stands.
+      apcu_add($created_key, $new_watermark);
       return;
     }
-    if (is_int($old_created)) {
-      // If the compare-and-swap fails, another process refreshed the entry
-      // concurrently with an almost identical timestamp.
-      apcu_cas($created_key, $old_created, $created_ms);
+    if (is_int($old_watermark)) {
+      // If the compare-and-swap fails, another process updated the entry
+      // concurrently; its attestation stands.
+      apcu_cas($created_key, $old_watermark, $new_watermark);
     }
     // When the entry holds something else than an integer, a cache ID
     // collision replaced it with another value. It is ignored when reading,
