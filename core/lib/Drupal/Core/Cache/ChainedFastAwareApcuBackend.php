@@ -31,6 +31,9 @@ use Drupal\Component\Assertion\Inspector;
  * backend, that write stampede degrades to compare-and-swap calls on
  * integers.
  *
+ * Requires 64-bit PHP: the watermark packs a millisecond timestamp shifted
+ * by GEN_BITS into one integer, which overflows on 32-bit builds.
+ *
  * @ingroup cache
  */
 class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCacheBackendInterface {
