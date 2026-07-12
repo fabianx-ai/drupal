@@ -222,15 +222,16 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
     // concurrent set() calls for the same cache ID do not all pay for the
     // write-locked apcu_store() call.
     if ($old_lock === NULL) {
-      // Initialize the lock entry with a FRESH time reading (not the value
-      // stamped at set() entry): generations issued after an eviction are
-      // then disjoint from any generation an earlier, stalled writer can
-      // hold, which is what defeats the eviction-ABA the TLA+ model
-      // exhibits for a restart at a reused value. If another process beats
-      // us to the add, its value differs from ours, the compare-and-swap
-      // below fails, and this write is skipped (the other writer's is in
-      // flight).
-      $old_lock = (int) (microtime(TRUE) * 1000);
+      // Initialize the lock entry with a RANDOM value: each (re-)creation
+      // of the entry opens a fresh generation lineage, and randomization
+      // makes a collision between lineages (the eviction-ABA the TLA+
+      // model exhibits for deterministic restarts, including time-derived
+      // ones under clock regression) improbable at ~2^-63 per pair --
+      // orders of magnitude below hardware bit-flip rates. The model
+      // verifies the design under the disjoint-lineage abstraction. If
+      // another process beats us to the add, its value differs from ours,
+      // the compare-and-swap below fails, and this write is skipped.
+      $old_lock = random_int(1, PHP_INT_MAX - 1);
       apcu_add($lock_key, $old_lock);
     }
     if (!is_int($old_lock)) {
@@ -244,9 +245,9 @@ class ChainedFastAwareApcuBackend extends ApcuBackend implements RefreshableCach
       return;
     }
 
-    // Wrap to a fresh time reading, never to a reusable small value.
+    // Wrap to a fresh random lineage, never to a reusable small value.
     $new_lock = $old_lock === PHP_INT_MAX
-      ? (int) (microtime(TRUE) * 1000)
+      ? random_int(1, PHP_INT_MAX - 1)
       : $old_lock + 1;
     if (apcu_cas($lock_key, $old_lock, $new_lock)) {
       $this->storePayload($cid, $data, $expire, $tags, $new_lock);
