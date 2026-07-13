@@ -6,6 +6,7 @@ namespace Drupal\KernelTests\Core\Cache;
 
 use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Cache\ApcuBackend;
+use Drupal\Core\Cache\CacheBackendInterface;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -33,6 +34,20 @@ class ApcuBackendTest extends GenericCacheBackendUnitTestBase {
       $this->cacheBackends[$bin]->removeBin();
     }
     parent::tearDown();
+  }
+
+  /**
+   * Tests that invalidation keeps the item's data and tags.
+   */
+  public function testInvalidateKeepsDataAndTags(): void {
+    $backend = $this->getCacheBackend();
+    $backend->set('apcu_invalidate_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1']);
+    $backend->invalidate('apcu_invalidate_test');
+
+    $this->assertFalse($backend->get('apcu_invalidate_test'));
+    $cached = $backend->get('apcu_invalidate_test', TRUE);
+    $this->assertSame('some value', $cached->data);
+    $this->assertSame(['test_tag:1'], $cached->tags);
   }
 
   /**

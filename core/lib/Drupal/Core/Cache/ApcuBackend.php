@@ -255,7 +255,7 @@ class ApcuBackend implements CacheBackendInterface {
    */
   public function invalidateMultiple(array $cids) {
     foreach ($this->getMultiple($cids) as $cache) {
-      $this->set($cache->cid, $cache, $this->time->getRequestTime() - 1);
+      $this->set($cache->cid, $cache->data, $this->time->getRequestTime() - 1, $cache->tags);
     }
   }
 
