@@ -30,6 +30,10 @@ parameters:
     # Load aliases.
     - lib/Drupal/Core/Serialization/Yaml.php
 
+  scanFiles:
+    # APCu expiration identifier functions, not yet in PHPStan's map.
+    - stubs/apcu-expiration-identifiers.php
+
   excludePaths:
     # Skip sites directory.
     - ../sites

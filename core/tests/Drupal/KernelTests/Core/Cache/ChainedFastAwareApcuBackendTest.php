@@ -13,16 +13,19 @@ use Drupal\Core\Cache\ChainedFastBackend;
 use Drupal\Core\Cache\MemoryBackend;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
+use PHPUnit\Framework\Attributes\RequiresFunction;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 
 /**
  * Tests the ChainedFastBackend aware APCu cache backend.
  *
  * Extends the ApcuBackend test case, so the whole generic cache backend test
- * suite runs against this backend as well.
+ * suite runs against this backend as well; without an epoch it behaves like
+ * its parent.
  */
 #[Group('Cache')]
 #[RequiresPhpExtension('apcu')]
+#[RequiresFunction('apcu_add_ei')]
 #[RunTestsInSeparateProcesses]
 class ChainedFastAwareApcuBackendTest extends ApcuBackendTest {
 
@@ -34,53 +37,81 @@ class ChainedFastAwareApcuBackendTest extends ApcuBackendTest {
   }
 
   /**
-   * Tests that setting unchanged data does not rewrite the payload.
+   * Tests storing and revalidating against an epoch.
    */
-  public function testTimestampOnlyRefresh(): void {
+  public function testEpochStoreAndRevalidate(): void {
     $backend = $this->getCacheBackend();
-    $backend->set('apcu_refresh_test', 'some value');
-    $key = $backend->getApcuKey('apcu_refresh_test');
+    $key = $backend->getApcuKey('apcu_epoch_test');
 
+    $backend->set('apcu_epoch_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, [], '1000.5');
     $raw_before = apcu_fetch($key);
-    $created_before = $backend->get('apcu_refresh_test')->created;
 
-    // Ensure a measurable clock difference at millisecond resolution.
+    // The item revalidates its own epoch.
+    $cids = ['apcu_epoch_test'];
+    $items = $backend->getMultiple($cids, FALSE, '1000.5');
+    $this->assertSame([], $cids);
+    $this->assertSame('some value', $items['apcu_epoch_test']->data);
+    $this->assertSame(1000.5, $items['apcu_epoch_test']->created);
+
+    // A second set() under the same epoch is skipped entirely inside APCu,
+    // even with different data: within one epoch the consistent data cannot
+    // have changed (consistent writes advance the epoch), so racing writers
+    // collapse to the first store.
     usleep(5000);
-    $backend->set('apcu_refresh_test', 'some value');
-
-    // The payload was not rewritten, but the created timestamp moved
-    // forward.
+    $backend->set('apcu_epoch_test', 'racing value', CacheBackendInterface::CACHE_PERMANENT, [], '1000.5');
     $raw_after = apcu_fetch($key);
     $this->assertSame($raw_before->created, $raw_after->created);
-    $this->assertGreaterThan($created_before, $backend->get('apcu_refresh_test')->created);
+    $this->assertSame('some value', $raw_after->data);
 
-    // Changing the data rewrites the payload.
-    usleep(5000);
-    $backend->set('apcu_refresh_test', 'another value');
-    $raw_changed = apcu_fetch($key);
-    $this->assertNotSame($raw_before->created, $raw_changed->created);
-    $this->assertSame('another value', $backend->get('apcu_refresh_test')->data);
+    // A set() under a new epoch replaces the item.
+    $backend->set('apcu_epoch_test', 'new value', CacheBackendInterface::CACHE_PERMANENT, [], '2000.5');
+    $cids = ['apcu_epoch_test'];
+    $items = $backend->getMultiple($cids, FALSE, '2000.5');
+    $this->assertSame('new value', $items['apcu_epoch_test']->data);
+    $this->assertSame(2000.5, $items['apcu_epoch_test']->created);
+  }
 
-    // Changing only the tags also rewrites the payload.
-    usleep(5000);
-    $backend->set('apcu_refresh_test', 'another value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1']);
-    $raw_tagged = apcu_fetch($key);
-    $this->assertNotSame($raw_changed->created, $raw_tagged->created);
-    $this->assertSame(['test_tag:1'], $backend->get('apcu_refresh_test')->tags);
+  /**
+   * Tests that an epoch mismatch reports the item as maximally stale.
+   */
+  public function testEpochMismatchReportsStale(): void {
+    $backend = $this->getCacheBackend();
+    $backend->set('apcu_stale_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, [], '1000.5');
 
-    // Passing a previously fetched item back into set() also refreshes the
-    // created timestamp without rewriting the payload.
-    $item = $backend->get('apcu_refresh_test');
-    usleep(5000);
-    $backend->set('apcu_refresh_test', 'another value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1'], $item);
-    $raw_after_item = apcu_fetch($key);
-    $this->assertSame($raw_tagged->created, $raw_after_item->created);
-    $this->assertGreaterThan($item->created, $backend->get('apcu_refresh_test')->created);
+    $cids = ['apcu_stale_test'];
+    $items = $backend->getMultiple($cids, FALSE, '2000.5');
+    $this->assertSame(0.0, (float) $items['apcu_stale_test']->created);
+    $this->assertSame('some value', $items['apcu_stale_test']->data);
+  }
 
-    // A passed item does not prevent writing changed data.
-    $item = $backend->get('apcu_refresh_test');
-    $backend->set('apcu_refresh_test', 'changed value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1'], $item);
-    $this->assertSame('changed value', $backend->get('apcu_refresh_test')->data);
+  /**
+   * Tests that an epoch-less set() invalidates any stored epoch.
+   */
+  public function testPlainSetClearsEpoch(): void {
+    $backend = $this->getCacheBackend();
+    $backend->set('apcu_plain_test', 'epoch value', CacheBackendInterface::CACHE_PERMANENT, [], '1000.5');
+
+    // A plain set() stores without an identifier, so no epoch matches.
+    $backend->set('apcu_plain_test', 'plain value');
+    $cids = ['apcu_plain_test'];
+    $items = $backend->getMultiple($cids, FALSE, '1000.5');
+    $this->assertSame(0.0, (float) $items['apcu_plain_test']->created);
+    $this->assertSame('plain value', $items['apcu_plain_test']->data);
+
+    // Without an epoch the backend behaves like its parent.
+    $this->assertSame('plain value', $backend->get('apcu_plain_test')->data);
+  }
+
+  /**
+   * Tests that an item occupies a single APCu entry.
+   */
+  public function testSingleEntryPerItem(): void {
+    $backend = $this->getCacheBackend();
+    $backend->set('apcu_single_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, [], '1000.5');
+
+    $prefix = $backend->getApcuKey('apcu_single_test');
+    $iterator = new \APCUIterator('/^' . preg_quote($prefix, '/') . '/');
+    $this->assertSame(1, iterator_count($iterator));
   }
 
   /**
@@ -88,169 +119,49 @@ class ChainedFastAwareApcuBackendTest extends ApcuBackendTest {
    */
   public function testRefreshAfterTagInvalidation(): void {
     $backend = $this->getCacheBackend();
-    $backend->set('apcu_tag_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1']);
+    $backend->set('apcu_tag_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1'], '1000.5');
     Cache::invalidateTags(['test_tag:1']);
-    $this->assertFalse($backend->get('apcu_tag_test'));
 
-    // Setting identical data must revalidate the item, so the payload has
-    // to be rewritten with a fresh checksum.
-    $backend->set('apcu_tag_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1']);
-    $this->assertSame('some value', $backend->get('apcu_tag_test')->data);
+    $cids = ['apcu_tag_test'];
+    $items = $backend->getMultiple($cids, FALSE, '1000.5');
+    $this->assertSame([], $items);
+
+    // Revalidating under a new epoch stores a fresh checksum.
+    $backend->set('apcu_tag_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, ['test_tag:1'], '2000.5');
+    $cids = ['apcu_tag_test'];
+    $items = $backend->getMultiple($cids, FALSE, '2000.5');
+    $this->assertSame('some value', $items['apcu_tag_test']->data);
   }
 
   /**
-   * Tests that delete() removes the created timestamp and lock entries.
+   * Tests the write-once behavior through ChainedFastBackend.
    */
-  public function testHelperEntryCleanup(): void {
-    $backend = $this->getCacheBackend();
-    $backend->set('apcu_cleanup_test', 'some value');
-    $key = $backend->getApcuKey('apcu_cleanup_test');
-
-    $this->assertTrue(apcu_exists($key));
-    $this->assertTrue(apcu_exists($key . ':apcu_created_time'));
-    $this->assertTrue(apcu_exists($key . ':apcu_update_lock'));
-
-    $backend->delete('apcu_cleanup_test');
-    $this->assertFalse(apcu_exists($key));
-    $this->assertFalse(apcu_exists($key . ':apcu_created_time'));
-    $this->assertFalse(apcu_exists($key . ':apcu_update_lock'));
-  }
-
-  /**
-   * Tests cache IDs that collide with the created timestamp and lock entries.
-   */
-  public function testHelperEntryCollision(): void {
-    $backend = $this->getCacheBackend();
-    $backend->set('collide', 'some value');
-
-    // These cache IDs overwrite the lock and created timestamp entries of
-    // 'collide' with a payload object.
-    $backend->set('collide:apcu_update_lock', 'lock value');
-    $backend->set('collide:apcu_created_time', 'created value');
-    $this->assertSame('lock value', $backend->get('collide:apcu_update_lock')->data);
-    $this->assertSame('created value', $backend->get('collide:apcu_created_time')->data);
-
-    // Reading and writing the original item still works.
-    $this->assertSame('some value', $backend->get('collide')->data);
-    $backend->set('collide', 'new value');
-    $this->assertSame('new value', $backend->get('collide')->data);
-    $backend->set('collide', 'new value');
-    $this->assertSame('new value', $backend->get('collide')->data);
-
-    // The colliding items were not damaged by the writes to the original
-    // item.
-    $this->assertSame('lock value', $backend->get('collide:apcu_update_lock')->data);
-    $this->assertSame('created value', $backend->get('collide:apcu_created_time')->data);
-  }
-
-  /**
-   * Tests that a generation-mismatched payload is refused as fresh.
-   *
-   * Regression test for the interleaving found by the TLA+ model
-   * (formal/RevalidationWatermarks.tla in the paper repository): a writer
-   * that stalls between winning its lock generation and storing must not
-   * have its stale bytes vouched for by a newer generation's watermark.
-   * Readers compare the generation stamped into the payload against the
-   * current lock entry; a mismatch reports the item as maximally stale.
-   */
-  public function testStaleGenerationRefused(): void {
-    $backend = $this->getCacheBackend();
-    $backend->set('gen_test', 'some value');
-    $key = $backend->getApcuKey('gen_test');
-    $this->assertGreaterThan(0, $backend->get('gen_test')->created);
-
-    // Simulate a newer generation having completed after this payload's
-    // writer won its own: advance the lock counter past the stamp.
-    apcu_store($key . ':apcu_update_lock', 99);
-
-    // Standalone consumers still get the data, but the item reports as
-    // maximally stale, so layered consumers will refetch it.
-    $item = $backend->get('gen_test');
-    $this->assertSame('some value', $item->data);
-    $this->assertSame(0, $item->created);
-
-    // A subsequent set() with identical data must not take the fast path:
-    // the payload is rewritten with the current generation and freshness
-    // returns (self-healing rather than a permanent refetch loop).
-    $backend->set('gen_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, [], $item);
-    $this->assertGreaterThan(0, $backend->get('gen_test')->created);
-    $this->assertSame(100, apcu_fetch($key)->apcu_generation);
-    $this->assertSame(100, apcu_fetch($key . ':apcu_created_time') & ((1 << 20) - 1));
-  }
-
-  /**
-   * Tests recovery when the lock entry is evicted (generation ABA guard).
-   *
-   * Regression test for the eviction interleaving found by the TLA+ model:
-   * if an evicted lock entry were re-created at a reused value, a stalled
-   * writer's stale store could match the re-created counter and a newer
-   * watermark. The lock entry is therefore re-created at a random value
-   * (collision between lineages ~2^-63 per pair), and the watermark
-   * attests the generation it vouches for.
-   */
-  public function testLockEvictionHeals(): void {
-    $backend = $this->getCacheBackend();
-    $backend->set('evict_test', 'some value');
-    $key = $backend->getApcuKey('evict_test');
-    $this->assertGreaterThan(0, $backend->get('evict_test')->created);
-
-    // Simulate APCu evicting the lock entry under memory pressure.
-    apcu_delete($key . ':apcu_update_lock');
-
-    // Without a lock entry there is no trustworthy attestation.
-    $item = $backend->get('evict_test');
-    $this->assertSame('some value', $item->data);
-    $this->assertSame(0, $item->created);
-
-    // The next write re-creates the lock entry at a random value, so a
-    // collision with any pre-eviction stamp is improbable (~2^-63).
-    $backend->set('evict_test', 'some value', CacheBackendInterface::CACHE_PERMANENT, [], $item);
-    $this->assertGreaterThan(0, $backend->get('evict_test')->created);
-    $lock = apcu_fetch($key . ':apcu_update_lock');
-    $this->assertGreaterThan(0, $lock);
-    $this->assertSame($lock, apcu_fetch($key)->apcu_generation);
-  }
-
-  /**
-   * Tests that ChainedFastBackend refreshes items without payload rewrites.
-   */
-  public function testChainedFastBackendRefresh(): void {
+  public function testChainedFastWriteOnce(): void {
     $consistent = new MemoryBackend(\Drupal::service(TimeInterface::class));
     $fast = $this->getCacheBackend();
+    $chained = new ChainedFastBackend($consistent, $fast, 'chained_test');
     $key = $fast->getApcuKey('chained_item');
-    $bin = $this->getTestBin();
 
-    $consistent->set('chained_item', 'chained data');
+    $chained->set('chained_item', 'some value');
+    $this->assertSame('some value', $chained->get('chained_item')->data);
+    $raw_first = apcu_fetch($key);
+    $this->assertIsObject($raw_first);
 
-    // Set the last write timestamp to the past, so that the fast backend is
-    // used immediately instead of after the grace period.
-    $consistent->set(ChainedFastBackend::LAST_WRITE_TIMESTAMP_PREFIX . 'cache_' . $bin, round(microtime(TRUE), 3) - 60);
-    $chained = new ChainedFastBackend($consistent, $fast, $bin);
-
-    // The first read populates the fast backend.
-    $cids = ['chained_item'];
-    $items = $chained->getMultiple($cids);
-    $this->assertSame('chained data', $items['chained_item']->data);
-    $raw_initial = apcu_fetch($key);
-    $this->assertSame('chained data', $raw_initial->data);
-
-    // Move the last write timestamp between the fast item's created time and
-    // now, so the fast item is considered outdated on the next read.
+    // Repeated gets revalidate against the stored epoch without rewriting.
     usleep(5000);
-    $consistent->set(ChainedFastBackend::LAST_WRITE_TIMESTAMP_PREFIX . 'cache_' . $bin, round(microtime(TRUE), 3));
+    $this->assertSame('some value', $chained->get('chained_item')->data);
+    $this->assertSame($raw_first->created, apcu_fetch($key)->created);
+
+    // A write to the bin outdates the fast backend. The next get refetches
+    // from the consistent backend and re-attests the item under the new
+    // epoch: exactly one store, after which gets revalidate again.
     usleep(5000);
-
-    // A new instance rereads the last write timestamp; the outdated fast item
-    // gets refreshed from the consistent backend without a payload rewrite.
-    $chained = new ChainedFastBackend($consistent, $fast, $bin);
-    $cids = ['chained_item'];
-    $items = $chained->getMultiple($cids);
-    $this->assertSame('chained data', $items['chained_item']->data);
-    $raw_refreshed = apcu_fetch($key);
-    $this->assertSame($raw_initial->created, $raw_refreshed->created);
-
-    // The refreshed item is now considered up to date again.
-    $this->assertGreaterThan($consistent->get(ChainedFastBackend::LAST_WRITE_TIMESTAMP_PREFIX . 'cache_' . $bin)->data, $fast->get('chained_item')->created);
+    $chained->set('other_item', 'other value');
+    $this->assertSame('some value', $chained->get('chained_item')->data);
+    $raw_reattested = apcu_fetch($key);
+    usleep(5000);
+    $this->assertSame('some value', $chained->get('chained_item')->data);
+    $this->assertSame($raw_reattested->created, apcu_fetch($key)->created);
   }
 
 }

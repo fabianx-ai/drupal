@@ -112,7 +112,7 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
   public function getMultiple(&$cids, $allow_invalid = FALSE) {
     $cids_copy = $cids;
     $cache = [];
-    $outdated = [];
+    $fast_backend_is_refreshable = $this->fastBackend instanceof RefreshableCacheBackendInterface;
 
     // If we can determine the time at which the last write to the consistent
     // backend occurred (we might not be able to if it has been recently
@@ -161,7 +161,15 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
       // exceptions, we proceed to check the consistent (authoritative) backend
       // and allow exceptions from that to bubble up.
       try {
-        $items = $this->fastBackend->getMultiple($cids, $allow_invalid);
+        if ($fast_backend_is_refreshable) {
+          // Let the fast backend attest freshness against the bin's last
+          // write timestamp itself: items it stored under this epoch come
+          // back with created equal to it, all others with created = 0.
+          $items = $this->fastBackend->getMultiple($cids, $allow_invalid, (string) $last_write_timestamp);
+        }
+        else {
+          $items = $this->fastBackend->getMultiple($cids, $allow_invalid);
+        }
       }
       catch (\Exception) {
         $cids = $cids_copy;
@@ -174,10 +182,6 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
       foreach ($items as $item) {
         if ($item->created < $last_write_timestamp) {
           $cids[array_search($item->cid, $cids_copy)] = $item->cid;
-          // Keep the outdated item so that it can be passed back to the fast
-          // backend, which can then skip rewriting the payload when only the
-          // created timestamp is outdated.
-          $outdated[$item->cid] = $item;
         }
         else {
           $cache[$item->cid] = $item;
@@ -189,7 +193,6 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
     // backend, retrieve them from the consistent backend and store them in the
     // fast one.
     if ($cids) {
-      $fast_backend_is_refreshable = $this->fastBackend instanceof RefreshableCacheBackendInterface;
       foreach ($this->consistentBackend->getMultiple($cids, $allow_invalid) as $item) {
         $cache[$item->cid] = $item;
         // Only write back to the fast backend if the created time will be later
@@ -197,10 +200,11 @@ class ChainedFastBackend implements CacheBackendInterface, CacheTagsInvalidatorI
         // avoid wasted writes.
         if ((!$allow_invalid || $item->valid) && $compare > $last_write_timestamp) {
           if ($fast_backend_is_refreshable) {
-            // Pass the outdated fast backend item along, which allows the
-            // fast backend to skip rewriting the payload when the data did
-            // not change and only its created timestamp is outdated.
-            $this->fastBackend->set($item->cid, $item->data, $item->expire, $item->tags, $outdated[$item->cid] ?? NULL);
+            // Passing the epoch lets the fast backend skip the write
+            // entirely when the stored item already revalidates it: after
+            // an invalidation of the bin, unchanged items are re-attested
+            // with one epoch compare instead of a payload rewrite.
+            $this->fastBackend->set($item->cid, $item->data, $item->expire, $item->tags, (string) $last_write_timestamp);
           }
           else {
             $this->fastBackend->set($item->cid, $item->data, $item->expire, $item->tags);

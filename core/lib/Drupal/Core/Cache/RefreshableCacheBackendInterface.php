@@ -3,24 +3,54 @@
 namespace Drupal\Core\Cache;
 
 /**
- * Defines a cache backend that can reuse previously fetched items in set().
+ * Defines a cache backend that can attest item freshness against an epoch.
  *
- * When a caller has already fetched a (possibly outdated) cache item and
- * decides to write the same cache ID again, backends implementing this
- * interface can compare the passed item with the new data and refresh the
- * stored item cheaply when the data did not change, instead of writing the
- * full payload again.
+ * An epoch is an opaque string naming the point in time a caller considers
+ * current, for example the last write timestamp of a cache bin. Backends
+ * implementing this interface store the epoch together with the item, as one
+ * atomic unit, and compare epochs instead of creation timestamps:
+ * - set() with an epoch stores the item tagged with that epoch, and skips
+ *   the write entirely when the stored item already carries the same epoch.
+ * - getMultiple() with an epoch reports items stored under a different epoch
+ *   as maximally stale (created = 0), so that callers refresh them.
  *
- * This is used by \Drupal\Core\Cache\ChainedFastBackend, which writes all
- * items of a bin to the fast backend again whenever the bin was written to,
- * usually with unchanged data.
+ * This is used by \Drupal\Core\Cache\ChainedFastBackend, which invalidates
+ * all fast backend items of a bin whenever the bin is written. With an
+ * epoch-attesting fast backend, re-validating an unchanged item after such
+ * an invalidation costs one compare against the stored epoch instead of a
+ * rewrite of the full payload, so the post-invalidation write stampede
+ * degrades to reads.
  *
  * @ingroup cache
  */
 interface RefreshableCacheBackendInterface extends CacheBackendInterface {
 
   /**
-   * Stores data for a cache ID, reusing a previously fetched item.
+   * Returns data from the persistent cache, validated against an epoch.
+   *
+   * @param string[] $cids
+   *   An array of cache IDs for the data to retrieve. This is passed by
+   *   reference, and will have the IDs that were not found removed.
+   * @param bool $allow_invalid
+   *   (optional) If TRUE, cache items may be returned even if they have
+   *   expired or been invalidated. Defaults to FALSE.
+   * @param string|null $epoch
+   *   (optional) The epoch the caller validates freshness against. Items
+   *   stored under this epoch are returned with their created timestamp set
+   *   to the epoch's numeric value; items stored under any other epoch (or
+   *   without one) are returned with created = 0. The stored (item, epoch)
+   *   pair is read atomically. When NULL, this method behaves like
+   *   CacheBackendInterface::getMultiple().
+   *
+   * @return array
+   *   An array of cache item objects indexed by cache ID.
+   *
+   * @see \Drupal\Core\Cache\CacheBackendInterface::getMultiple()
+   */
+  public function getMultiple(&$cids, $allow_invalid = FALSE, ?string $epoch = NULL);
+
+  /**
+   * Stores data in the persistent cache, tagged with an epoch.
    *
    * @param string $cid
    *   The cache ID of the data to store.
@@ -38,17 +68,14 @@ interface RefreshableCacheBackendInterface extends CacheBackendInterface {
    *   An array of tags to be stored with the cache item. These should
    *   normally identify objects used to build the cache item, which should
    *   trigger cache invalidation when updated.
-   * @param object|null $item
-   *   (optional) A cache item previously returned by getMultiple() for the
-   *   same cache ID, possibly with outdated data. Defaults to NULL.
-   *   @internal The item must originate from this backend's getMultiple().
-   *   For such items, passing the item is never worse than omitting it:
-   *   every internal mutation is a compare-and-swap from the witnessed
-   *   values the item carries, so a stale item degrades to skipped work,
-   *   never to a state that racing plain set() calls could not produce.
+   * @param string|null $epoch
+   *   (optional) The epoch this write revalidates. When the stored item
+   *   already carries this epoch, the backend skips the write entirely; the
+   *   stored (item, epoch) pair is only ever replaced as one atomic unit.
+   *   When NULL, this method behaves like CacheBackendInterface::set().
    *
    * @see \Drupal\Core\Cache\CacheBackendInterface::set()
    */
-  public function set($cid, $data, $expire = CacheBackendInterface::CACHE_PERMANENT, array $tags = [], ?object $item = NULL): void;
+  public function set($cid, $data, $expire = CacheBackendInterface::CACHE_PERMANENT, array $tags = [], ?string $epoch = NULL): void;
 
 }
